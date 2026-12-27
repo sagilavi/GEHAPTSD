@@ -37,7 +37,7 @@ from C_IRR_Core import (  # noqa: F401
     ZONE_ORDER, compute_general_lexis_split, compute_general_rate_overall, current_alt_exposures,
     first_of, first_of_raw, followup_end_for, get_exposure_meta_field, member_days,
     member_days_one, membership_pieces, normalize_profession_code, person_time_rate,
-    profession_code_label,
+    prior_case, profession_code_label,
 )
 
 
@@ -85,7 +85,7 @@ def compute_exposed_vs_general(frame, exposure_outcomes, downstream_outcomes,
     for outcome in downstream_outcomes:
         down = frame[f"first_{outcome}"]
         exp_rate, a, exp_person_years = person_time_rate(exposure_date, down, window_days)
-        n_at_risk = int((exposure_date.notna() & ~(down <= exposure_date)).sum())   # excl. prevalent cases
+        n_at_risk = int((exposure_date.notna() & ~prior_case(exposure_date, down)).sum())   # excl. prevalent cases
         gen_rate, c, gen_person_years = compute_general_rate_overall(frame, exposure_outcomes, outcome)
         irr = exp_rate / gen_rate if (pd.notna(gen_rate) and gen_rate > 0 and pd.notna(exp_rate)) else np.nan
 
@@ -436,7 +436,7 @@ def split_person_time_by_period(entry_dates, event_dates, window_days, periods):
     entry = entry_dates[valid]
     event = event_dates.reindex(entry.index)
 
-    prevalent = event.notna() & (event <= entry)   # same rule as person_time_events_and_years()
+    prevalent = prior_case(entry, event)   # same rule as person_time_events_and_years()
     entry, event = entry[~prevalent], event[~prevalent]
 
     window_end = entry + pd.to_timedelta(window_days, unit="D")
@@ -553,7 +553,7 @@ def compute_time_to_second_dx(frame, downstream_outcome, trauma_side, event_side
     fu_end = followup_end_for(entry.index)
     boundary = boundary.where(boundary <= fu_end, fu_end)
 
-    is_event = event.notna() & (event > entry) & (event <= boundary)
+    is_event = event.notna() & ~prior_case(entry, event) & (event <= boundary)
     if core.LAG_DAYS > 0:
         is_event &= (event - entry).dt.days >= core.LAG_DAYS
     if event_side == "pre":
@@ -568,7 +568,7 @@ def km_intervals(frame, downstream_outcome, group):
     first_trauma = first_of(frame, core.TRAUMA_EXPOSURE_OUTCOMES)
     entry = first_trauma.where((first_trauma >= OCT7) if group == 2 else (first_trauma < OCT7)).dropna()
     event = frame[f"first_{downstream_outcome}"].reindex(entry.index)
-    prevalent = event.notna() & (event <= entry)
+    prevalent = prior_case(entry, event)
     entry, event = entry[~prevalent], event[~prevalent]
 
     window_end = entry + pd.to_timedelta(core.FIXED_WINDOW_DAYS, unit="D")
@@ -809,12 +809,12 @@ def compute_s2_full_matrices(frame):
 #
 # Time-varying status, one comparison per (outcome, X). Each patient moves through statuses and
 # every stretch of person-time is counted in the status the patient was in at that time:
-#   none     : from fu_start (later of 2017 / age 15) until trauma, X, or fu_end -- no window
+#   none     : from fu_start (latest of 2017 / age 15 / joined Clalit) until trauma, X, or fu_end -- no window
 #   trauma   : from the trauma date until the earliest of trauma + FIXED_WINDOW_DAYS, X, fu_end
 #   X only   : from the X date until the earliest of X + FIXED_WINDOW_DAYS, trauma, fu_end
 #   both     : from the later of the two dates (any order) until + FIXED_WINDOW_DAYS / fu_end
-# The outcome ends the stretch it falls in; an outcome on/before a stretch's start = prior case
-# (no person-time). A patient whose trauma or X falls before age 15 (or, in a diagnoser mode, was
+# The outcome ends the stretch it falls in; an outcome on/before a stretch's start, or before the
+# patient joined Clalit = prior case (no person-time). A patient whose trauma or X falls before age 15 (or, in a diagnoser mode, was
 # not given by the matching diagnoser) is left out of that comparison, as in the rest of the file.
 # Before/after Oct 7 = by the date the patient ENTERED that status; "none" is always the whole
 # period (as the general population is on slides 2-3).
@@ -854,7 +854,7 @@ def comorbidity_segments(frame, outcome, x):
     parts = []
     for state in COMORB_STATES:
         start, end = starts[state], ends[state]
-        ok = start.notna() & (end > start) & ~(O.notna() & (O <= start))
+        ok = start.notna() & (end > start) & ~prior_case(start, O)
         start, end, o = start[ok], end[ok], O[ok]
         event = o.notna() & (o > start) & (o <= end)
         if core.LAG_DAYS > 0:
@@ -1186,7 +1186,7 @@ def compute_relative_year_split(entry_dates, event_dates, max_years=10, full_yea
     entry = entry_dates[valid]
     event = event_dates.reindex(entry.index)
 
-    prevalent = event.notna() & (event <= entry)   # same rule as person_time_events_and_years()
+    prevalent = prior_case(entry, event)   # same rule as person_time_events_and_years()
     entry, event = entry[~prevalent], event[~prevalent]
 
     # per-patient cap: Oct 7, or earlier if they left Clalit / died before it
@@ -1262,7 +1262,7 @@ def exposed_followup_detail(entry_dates, event_dates, window_days=None):
     window_days = core.FIXED_WINDOW_DAYS if window_days is None else window_days
     entry = entry_dates.dropna()
     event = event_dates.reindex(entry.index)
-    prevalent = event.notna() & (event <= entry)
+    prevalent = prior_case(entry, event)
     entry, event = entry[~prevalent], event[~prevalent]
 
     window_end = entry + pd.to_timedelta(window_days, unit="D")
@@ -1320,7 +1320,7 @@ def second_dx_flow(frame, outcome):
         fu_end = followup_end_for(entry.index)
         keep = pd.Series(True, index=entry.index)
         rules[side].append(keep.sum())
-        keep &= ~(down.notna() & (down <= entry))
+        keep &= ~prior_case(entry, down)
         rules[side].append(keep.sum())
         keep &= down.notna() & (down > entry)
         rules[side].append(keep.sum())
@@ -1333,7 +1333,7 @@ def second_dx_flow(frame, outcome):
         keep &= (down >= SECOND_DIAGNOSIS_PERIODS[0][1]) & (down < SECOND_DIAGNOSIS_PERIODS[-1][2])
         rules[side].append(keep.sum())
     names = [f"First {tr} before Oct 7 (pre) / on or after Oct 7 (post)",
-             f"No second diagnosis (column) on or before the {tr} date (not a prior case)",
+             f"No second diagnosis (column) on or before the {tr} date, or before joining Clalit (not a prior case)",
              f"Got the second diagnosis after the {tr} date (any time)",
              f"... within {core.FIXED_WINDOW_DAYS // 30} months of the {tr} date",
              f"... by the study end ({STUDY_END:%d.%m.%Y})",

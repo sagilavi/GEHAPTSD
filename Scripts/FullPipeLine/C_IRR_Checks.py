@@ -34,10 +34,11 @@ import C_IRR_Analyses as analyses   # run-time state -- read as analyses.NAME
 from C_IRR_Core import (  # noqa: F401
     AGE_BANDS, ALL_OUTCOMES, DIAGNOSER_MODES, FOCUS_OUTCOMES, MEMBERSHIP_PERIODS_COL, OCT7,
     POPULATIONS, PSYCHIATRIST_PROFESSION_CODES, REGISTRY_START, STUDY_END, TRAUMA_MODES, apply_age,
-    compute_general_lexis_split, compute_general_rate_overall, first_of, first_of_raw,
-    general_intervals, get_exposure_meta_field, member_days, membership_pieces,
+    compute_general_lexis_split, compute_general_rate_overall, exposed_intervals, first_of,
+    first_of_raw, general_intervals, get_exposure_meta_field, member_days, membership_pieces,
     normalize_profession_code, parse_membership_gaps, periods_from_years,
     person_time_events_and_years, set_diagnoser_mode, set_trauma_mode, set_window_mode,
+    time_before_joining,
 )
 from C_IRR_Analyses import (  # noqa: F401
     HOSPITAL_FACILITY_PATTERNS, SECOND_DIAGNOSIS_PERIODS, compute_b1_raw_rr,
@@ -132,12 +133,12 @@ def _check_membership_gap_logic(frame, gaps, all_days, kept_days, check, sample_
           f"{int(differ.sum()):,} of {int(several.sum()):,} differ")
 
     # (d) separate calculation on a sample: days inside [fu_start, fu_end] covered by
-    # (before the first period) + each period + (after the last period)
+    # each period + (after the last period). Time before the first period is never covered.
     rows = frame.index[several.values][:sample_size]   # chosen from the text, not from the parsed gaps
 
     def covered_days(text, start, end):
         periods = sorted(tuple(pd.to_datetime(p.split("-"), format="%d/%m/%Y")) for p in text.split(":"))
-        covered = [(t.min, periods[0][0])] + periods + [(periods[-1][1], t.max)]
+        covered = periods + [(periods[-1][1], t.max)]
         return sum(max(0, (min(end, e) - max(start, s)).days) for s, e in covered)
 
     expected = pd.Series([covered_days(periods_text[r], frame.at[r, "fu_start"], frame.at[r, "fu_end"])
@@ -152,6 +153,62 @@ def _check_membership_gap_logic(frame, gaps, all_days, kept_days, check, sample_
     piece_days = piece_days.groupby(level=0).sum().reindex(rows, fill_value=0)
     differ = piece_days != kept_days[rows]
     check("KM curve pieces add up to the member days", not bool(differ.any()), f"{int(differ.sum()):,} differ")
+
+
+def _check_joining_logic(frame, check, info, sample_size=5000):
+    """1e. No person-time before the patient joined Clalit, in the general and the exposed group."""
+    t = pd.Timestamp
+    joined = frame["membership_start"]
+    late = joined > REGISTRY_START
+    info("patients with no membership start date (followed from 2017 / age 15)", f"{int(joined.isna().sum()):,}")
+    info("patients who joined after 1.1.2017", f"{int(late.sum()):,}")
+
+    # --- general group ---
+    start_without_joining = frame["age15_date"].where(frame["age15_date"] > REGISTRY_START, REGISTRY_START)
+    years = lambda start: (frame["fu_end"] - start).dt.days.clip(lower=0).sum() / 365.25
+    before, after = years(start_without_joining), years(frame["fu_start"])
+    info("person-years before joining Clalit, left out of follow-up (all patients)",
+         f"{before - after:,.0f} of {before:,.0f} ({(before - after) / before:.2%})" if before else "0")
+    check("follow-up never starts before joining Clalit, before 2017 or before age 15",
+          not bool(((frame["fu_start"] < joined) | (frame["fu_start"] < REGISTRY_START)
+                    | (frame["fu_start"] < frame["age15_date"])).any()))
+    if MEMBERSHIP_PERIODS_COL in frame.columns:
+        text = frame[MEMBERSHIP_PERIODS_COL].astype(str)
+        several = text.str.contains(":")
+        first_start = pd.to_datetime(text[several].str.split("-").str[0], format="%d/%m/%Y", errors="coerce")
+        differ = joined[several] != first_start
+        check("several periods: membership start = first period's start", not bool(differ.any()),
+              f"{int(differ.sum()):,} of {int(several.sum()):,} differ")
+
+    # --- exposed group: PTSD 1.1.2019, joined 1.1.2020 -> at risk 1.1.2020-1.1.2021 only ---
+    example = time_before_joining(pd.Series(t("2020-01-01"), index=["ex"]))
+    ex_days = int(member_days(pd.Series(t("2019-01-01"), index=["ex"]), pd.Series(t("2021-01-01"), index=["ex"]),
+                              gaps=example).iloc[0])
+    check("example: diagnosed 1.1.2019, joined 1.1.2020, followed to 1.1.2021 counts 366 days, not 731",
+          ex_days == 366, f"got {ex_days}")
+
+    entry = first_of(frame, core.TRAUMA_EXPOSURE_OUTCOMES)
+    info(f"{core.TRAUMA_EXPOSURE_LABEL} patients diagnosed from 2017 on, before they joined Clalit",
+         f"{int((late & (entry >= REGISTRY_START) & (entry < joined)).sum()):,} of {int(entry.notna().sum()):,}")
+    for outcome in FOCUS_OUTCOMES:
+        start, end, _, event = exposed_intervals(entry, frame[f"first_{outcome}"])
+        rows = start.index[late[start.index] & (start < joined[start.index])][:sample_size]
+        gaps = core._membership_gaps[core._membership_gaps.index.isin(rows)]
+        # separate calculation, patient by patient: days before 2017 + days from joining, minus gaps
+        expected = []
+        for r in rows:
+            stretches = [(t.min, REGISTRY_START), (joined[r], t.max)]
+            days = sum(max(0, (min(end[r], e) - max(start[r], s)).days) for s, e in stretches)
+            for gap in gaps[gaps.index == r].itertuples():
+                days -= max(0, (min(end[r], gap.gap_end) - max(start[r], gap.gap_start)).days)
+            expected.append(days)
+        counted = member_days(start, end)[rows]
+        differ = int((counted.values != np.array(expected, dtype=float)).sum())
+        check(f"exposed patients diagnosed before joining: no person-time between 2017 and joining [{outcome}]",
+              differ == 0, f"{differ:,} of {len(rows):,} differ")
+        in_block = late[start.index] & (event >= REGISTRY_START) & (event <= joined[start.index])
+        check(f"no exposed patient at risk had the outcome before joining (prior case) [{outcome}]",
+              not bool(in_block.any()), f"{int(in_block.sum()):,} found")
 
 
 def _run_sanity_checks_body(frame_full, entry_meta_full, downstream_meta_full, outcome_profession_meta_full):
@@ -191,7 +248,7 @@ def _run_sanity_checks_body(frame_full, entry_meta_full, downstream_meta_full, o
          f"{int((raw < frame['age15_date']).sum()):,} of {int(raw.notna().sum()):,}")
     check("no exposed entry is before its patient's 15th birthday",
           not bool((entry < frame.loc[entry.index, "age15_date"]).any()))
-    info("patients whose follow-up starts after 2017 (turned 15 after 1.1.2017)",
+    info("patients whose follow-up starts after 1.1.2017 (turned 15 or joined Clalit later)",
          f"{int((frame['fu_start'] > REGISTRY_START).sum()):,}")
 
     # --- 1c. Membership gaps (left Clalit and came back) ---
@@ -209,6 +266,9 @@ def _run_sanity_checks_body(frame_full, entry_meta_full, downstream_meta_full, o
         info("first-ever diagnoses dated inside a membership gap (still counted as events)",
              f"{int(in_gap.values.sum()):,}")
     _check_membership_gap_logic(frame, gaps, all_days, kept_days, check)
+
+    # --- 1e. Joining date (no follow-up before joining Clalit) ---
+    _check_joining_logic(frame, check, info)
 
     # --- 2. zone_populations sums to len(frame), for every age band (exhaustive/mutually
     # exclusive zone assignment -- nobody should be silently dropped) ---

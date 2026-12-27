@@ -25,9 +25,9 @@ import pandas as pd
 #              are set to the first start and the last end
 #        -1 -> no period in the cohort time (or no rows); start/end unchanged
 #
-# NOTE: script C ends follow-up at the membership end only, so for patients
-# with more than 1 period the gaps between periods still count as follow-up
-# until script C reads MultipleMemberships.
+# Step C (C_IRR_Core.py) uses all three: follow-up starts no earlier than the
+# membership start, stops at the membership end, and leaves out the gaps
+# between the periods in MultipleMemberships.
 #
 # Dates are written as DD/MM/YYYY, the same format as the rest of the file;
 # 06/06/2079 means still a member.
@@ -67,7 +67,7 @@ def parse_membership_dates(values):
 def columns_script_c_reads():
     """Column names step C loads, and its outcome names, read from step C itself."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import C_ChangeInIRRByExposre as step_c
+    import C_IRR_Core as step_c
     return set(step_c.NEEDED_COLS), list(step_c.ALL_OUTCOMES)
 
 

@@ -187,8 +187,9 @@ apply_user_settings()
 #      cohort composition alone.
 #   3. The general/reference population is measured via CONTINUOUS DYNAMIC-EXPOSURE LEXIS
 #      TRACKING (compute_general_lexis_split()), not a fixed window from an anchor point: every
-#      patient is tracked as "general" from fu_start (later of 2017 / age 15) until they get exposed
-#      (raw exposure date, any diagnoser), get the downstream outcome, or fu_end --
+#      patient is tracked as "general" from fu_start (latest of 2017 / age 15 / joined
+#      Clalit) until they get exposed (raw exposure date, any diagnoser), get the downstream
+#      outcome, or fu_end --
 #      whichever comes first -- and that continuous interval is split across whatever calendar
 #      periods a given chart needs (a single whole-period total for H2/heatmaps/B1, or
 #      per-year/per-quarter slices for the trend charts). This replaced an earlier design that
@@ -206,11 +207,12 @@ apply_user_settings()
 #      as a "hit" if it falls within LAG_DAYS of entry (protopathic-bias / same-episode
 #      relabeling concern) -- not enabled by default; Statement 6's latency histograms are the
 #      empirical basis for deciding whether a specific value is warranted.
-#   7. Person-time starts at fu_start = later of 2017 / age 15, stops at fu_end = membership
-#      end (left Clalit / death) or STUDY_END. Exposure before age 15 = excluded from both groups.
+#   7. Person-time starts at fu_start = latest of 2017 / age 15 / joined Clalit, stops at
+#      fu_end = membership end (left Clalit / death) or STUDY_END. Exposure before age 15 = excluded from both groups.
 #      Exposed follow-up runs from the exposure date to the earliest of downstream diagnosis,
-#      entry + FIXED_WINDOW_DAYS, fu_end. Prevalent cases (outcome already on/before the
-#      at-risk start) are excluded. See FOLLOW-UP END below.
+#      entry + FIXED_WINDOW_DAYS, fu_end, without the days from 2017 until the patient joined
+#      Clalit. Prevalent cases (outcome already on/before the
+#      at-risk start) are excluded. See FOLLOW-UP START AND END in C_IRR_Core.py.
 # This means Statement 1 page 1 and Statement 2 page 1 do NOT reproduce the original H2/B1
 # images' raw numbers anymore (those used unrestricted, any-time-ever, patient-count-based
 # follow-up) -- that divergence is intentional, per explicit instruction, not a bug.

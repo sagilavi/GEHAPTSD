@@ -1,13 +1,14 @@
 # Prints the output of set_followup() (C_IRR_Core.py) and the MEMBERSHIP sanity checks of the
-# pipeline (checks 1b, 1c and 1d of C_IRR_Checks.py), nothing else. No PDFs are written.
+# pipeline (checks 1b to 1e of C_IRR_Checks.py), nothing else. No PDFs are written.
 # Keep it in the same directory as the C_ files and run it; INPUT_FILE comes from USER SETTINGS.
 import pandas as pd
 import C_IRR_Core as core
-from C_IRR_Checks import _check_membership_gap_logic
+from C_IRR_Checks import _check_joining_logic, _check_membership_gap_logic
 from C_ChangeInIRRByExposre import INPUT_FILE
 
 # --- Load only the columns these checks need (much faster than the full run) ---
-columns = (["patient id", "birth date", core.MEMBERSHIP_END_COL, core.MEMBERSHIP_PERIODS_COL]
+columns = (["patient id", "birth date", core.MEMBERSHIP_START_COL, core.MEMBERSHIP_END_COL,
+            core.MEMBERSHIP_PERIODS_COL]
            + [f"{o}_start date" for o in core.ALL_OUTCOMES])
 df = pd.read_csv(INPUT_FILE, encoding="utf-8-sig", low_memory=False, usecols=lambda c: c in columns)
 frame = core.build_frame(df)[0]   # the pipeline's own fu_start / fu_end
@@ -54,5 +55,8 @@ if len(gaps):
 
 print("\n--- 1d. Separate re-calculation of the member days ---")
 _check_membership_gap_logic(frame, gaps, all_days, kept_days, check)
+
+print("\n--- 1e. Joining date (no follow-up before joining Clalit) ---")
+_check_joining_logic(frame, check, info)
 
 print(f"\n{sum(results)}/{len(results)} membership checks passed")

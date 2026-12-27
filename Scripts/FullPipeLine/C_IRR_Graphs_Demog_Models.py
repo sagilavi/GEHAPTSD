@@ -688,7 +688,7 @@ def desc_statement1_pages(pdf, frame, age_label):
     draw_table_page(pdf, f"DESCRIPTIVE | Slide 1 (H2) | numbers behind each bar, within {win}mo | {age_label}",
                     df, font_size=7.5,
                     note="rate = events / person-years x 1,000; IRR on slide 1 = rate / general rate. "
-                         "'prior cases excluded' = already had that outcome on/before the trauma date. "
+                         "'prior cases excluded' = already had that outcome on/before the trauma date, or before joining Clalit. "
                          "General PY = person-years of never-exposed time since 2017 (no window).")
     df2 = pd.DataFrame(prepost_rows).T; df2.index.name = "Outcome"
     draw_table_page(pdf, f"DESCRIPTIVE | Slides 2-3 (+4) | before vs after Oct 7, numbers behind each "
@@ -844,7 +844,7 @@ def desc_statement3_pages(pdf, frame, age_label):
             if f"first_{item}" not in frame.columns:
                 continue
             d = frame.loc[m, f"first_{item}"]
-            # same rule as Statement 3: only diagnoses made during follow-up (from age 15 / 2017)
+            # same rule as Statement 3: only diagnoses made during follow-up (from fu_start)
             in_fu = (d >= frame.loc[m, "fu_start"]) & (d <= frame.loc[m, "fu_end"])
             r[f"{item}: new dx pre"] = int((in_fu & (d < OCT7)).sum())
             r[f"{item}: new dx post"] = int((in_fu & (d >= OCT7)).sum())

@@ -115,29 +115,36 @@ REGISTRY_START = pd.Timestamp("2017-01-01")   # earliest point with data -- star
                                               # general-population tracking (see PERSON-TIME
                                               # CORE below). Replaces the old 5-anchor design.
 
-# --- FOLLOW-UP END: person-time stops when the patient leaves Clalit -------------------------
-# A diagnosis can only be recorded while a patient is an active member, so after membership ends
-# we don't know what happened -- counting that time would inflate the denominator.
+# --- FOLLOW-UP START AND END: person-time counts only while the patient is in Clalit ---------
+# A diagnosis can only be recorded while a patient is an active member, so before they join and
+# after they leave we don't know what happened -- counting that time would inflate the denominator.
 # Per patient (built in build_frame()):
 #   fu_end = earliest of ("cohort reference event-membership end date", STUDY_END)
 #            (2079-06-06 = still a member, capped at STUDY_END; missing -> STUDY_END)
-#   fu_start = later of (REGISTRY_START, 15th birthday) -- only the END comes from membership.
+#   fu_start = latest of (REGISTRY_START, 15th birthday, "cohort reference event-membership start
+#            date" = joined Clalit; missing -> not used). Step B2 sets that date to the start of
+#            the first membership period in 2017-2026.
 #   Days between two membership periods are not person-time -- see MEMBERSHIP GAPS below.
 # Rules, applied to EVERY person-time calculation below:
 #   - EXPOSED: at risk from the exposure (PTSD/ASR) date until the EARLIEST of -- the downstream
 #     diagnosis, entry + FIXED_WINDOW_DAYS, fu_end. A first-ever exposure before the 15th
 #     birthday is not an entry, and that patient is not general either -- excluded from both
 #     (enforced in first_of()). An exposure before 2017 at age 15+ is still an entry.
-#     Membership start / immigration date play no role.
+#     An exposure dated before the patient joined Clalit is still an entry, but the days from
+#     2017 until they joined are not person-time (see TIME BEFORE JOINING below); the window still
+#     counts from the exposure date. Immigration date plays no role.
 #   - GENERAL: tracked from fu_start until the earliest of exposure / downstream / fu_end.
 #   - PREVALENT CASES: a patient whose first-ever outcome is dated on/before the start of their
 #     at-risk time (entry for exposed, fu_start for general) is not at risk of a FIRST-ever
-#     outcome and contributes no person-time for that outcome -- incl. an outcome before age 15.
-#   - STATEMENT 3: diagnoses and person-years both counted only from fu_start (age 15).
+#     outcome and contributes no person-time for that outcome -- incl. an outcome before age 15
+#     and, in both groups, an outcome dated before the patient joined Clalit (prior_case()).
+#   - STATEMENT 3: diagnoses and person-years both counted only from fu_start.
+MEMBERSHIP_START_COL = "cohort reference event-membership start date"
 MEMBERSHIP_END_COL   = "cohort reference event-membership end date"
 MARKETING_SECTOR_COL = "marketing sector"
 FOLLOWUP_MIN_AGE     = 15
 _followup_end = None   # per-patient fu_end Series (full-population index), set by set_followup()
+_joined_date = None    # per-patient membership start Series (same index), set by set_followup()
 
 # --- MEMBERSHIP GAPS: only days as a member count as person-time ----------------------------
 # Patients leave Clalit and come back. Step B2 lists each patient's membership periods in
@@ -147,9 +154,18 @@ _followup_end = None   # per-patient fu_end Series (full-population index), set 
 # Follow-up still starts at fu_start and ends at fu_end (= the last membership end) as above;
 # windows stay calendar windows (a gap inside one is not counted, the window is not extended).
 # A diagnosis dated inside a gap is still counted as an event (see the sanity checks).
+#
+# --- TIME BEFORE JOINING -------------------------------------------------------------------
+# For a patient who joined Clalit after 1.1.2017, the days from 1.1.2017 until they joined are
+# left out by member_days() in the same way as a gap. The general group already starts at
+# fu_start, so this matters for EXPOSED patients diagnosed before they joined: PTSD 1.1.2019,
+# joined 1.1.2020, 24-month window -> 1 year at risk (2020), not 2. Days before 2017 are left as
+# they are: step B2 keeps only periods that reach 2017, so earlier membership is unknown.
+# Unlike a gap, a second diagnosis dated in this time is a prior case, not an event.
 MEMBERSHIP_PERIODS_COL = "MultipleMemberships"
 _membership_gaps = None      # DataFrame indexed by frame row: gap_start, gap_end
-_gaps_by_patient = {}        # same gaps, {frame row: [(gap_start, gap_end), ...]}
+_nonmember_days = None       # _membership_gaps + the time before joining, same columns
+_gaps_by_patient = {}        # _nonmember_days as {frame row: [(gap_start, gap_end), ...]}
 
 
 def parse_membership_gaps(periods_text):
@@ -171,30 +187,52 @@ def parse_membership_gaps(periods_text):
     return gaps[gaps["gap_end"] > gaps["gap_start"]]
 
 
+def time_before_joining(joined):
+    """REGISTRY_START -> joined Clalit, one row per patient who joined after REGISTRY_START."""
+    late = joined[joined > REGISTRY_START]
+    return pd.DataFrame({"gap_start": pd.Series(REGISTRY_START, index=late.index), "gap_end": late})
+
+
 def set_followup(frame):
-    global _followup_end, _membership_gaps, _gaps_by_patient
+    global _followup_end, _joined_date, _membership_gaps, _nonmember_days, _gaps_by_patient
     _followup_end = frame["fu_end"]
+    _joined_date = frame["membership_start"]
     if MEMBERSHIP_PERIODS_COL in frame.columns:
         _membership_gaps = parse_membership_gaps(frame[MEMBERSHIP_PERIODS_COL])
     else:
         print(f"WARNING: '{MEMBERSHIP_PERIODS_COL}' not found -- gaps between membership periods "
               f"are counted as follow-up (run step B2 first)")
         _membership_gaps = parse_membership_gaps(pd.Series(dtype=object))
+    before_joining = time_before_joining(_joined_date)
+    _nonmember_days = pd.concat([_membership_gaps, before_joining])
     _gaps_by_patient = {}
-    for row, gap_start, gap_end in zip(_membership_gaps.index, _membership_gaps["gap_start"],
-                                       _membership_gaps["gap_end"]):
+    for row, gap_start, gap_end in zip(_nonmember_days.index, _nonmember_days["gap_start"],
+                                       _nonmember_days["gap_end"]):
         _gaps_by_patient.setdefault(row, []).append((gap_start, gap_end))
     n_patients = _membership_gaps.index.nunique()
     print(f"Membership gaps: {len(_membership_gaps):,} gaps in {n_patients:,} patients "
           f"are left out of person-time")
+    print(f"Joined Clalit after {REGISTRY_START:%d/%m/%Y}: {len(before_joining):,} patients "
+          f"are followed only from the day they joined")
+
+
+def prior_case(entry, event):
+    """True = the outcome came before the patient's at-risk time, so there is no first-ever outcome
+    left to follow them for: it is dated on/before `entry`, or between REGISTRY_START and the day
+    they joined Clalit (fu_start does the same for the general group)."""
+    prior = event.notna() & (event <= entry)
+    if _joined_date is None:
+        return prior
+    joined = _joined_date.reindex(entry.index)
+    return prior | ((event >= REGISTRY_START) & (event <= joined) & (joined > REGISTRY_START))
 
 
 def member_days(start, end, gaps=None):
     """Days from start to end (per patient, index-aligned Series) minus the days that fall in a
-    membership gap. Negative/NaT behave as end - start does, so callers clip as before.
-    `gaps` defaults to the loaded patients' gaps (the sanity checks pass their own)."""
+    membership gap or before joining Clalit. Negative/NaT behave as end - start does, so callers
+    clip as before. `gaps` defaults to the loaded patients' (the sanity checks pass their own)."""
     days = (end - start).dt.days
-    gaps = _membership_gaps if gaps is None else gaps
+    gaps = _nonmember_days if gaps is None else gaps
     if gaps is None or gaps.empty:
         return days
     gaps = gaps[gaps.index.isin(start.index)]
@@ -216,7 +254,7 @@ def member_days_one(row, start, end):
 
 
 def membership_pieces(start, end):
-    """Splits each patient's [start, end] at their membership gaps. Returns (row, start, end,
+    """Splits each patient's [start, end] at their membership gaps / joining date. Returns (row, start, end,
     is_last) arrays, one entry per piece; patients without a gap keep one piece."""
     rows, starts, ends, last = [], [], [], []
     for row, s, e in zip(start.index, start, end):
@@ -287,8 +325,8 @@ def exposed_intervals(entry_dates, event_dates, window_days=None, lag_days=None)
     entry = entry_dates[valid]
     event = event_dates.reindex(entry.index)
 
-    # prevalent: already had the outcome on/before entry -- not at risk of a first-ever one
-    prevalent = event.notna() & (event <= entry)
+    # prevalent: already had the outcome when their at-risk time starts -- not at risk of a first one
+    prevalent = prior_case(entry, event)
     entry, event = entry[~prevalent], event[~prevalent]
 
     window_end = entry + pd.to_timedelta(window_days, unit="D")
@@ -320,10 +358,10 @@ def person_time_rate(entry_dates, event_dates, window_days=None, lag_days=None):
 # period it's meant to represent -- it bleeds into the following year(s), so "the general rate
 # for 2023" computed that way was never really just 2023. The correct fix is to drop the
 # window/anchor concept for the general side altogether: every patient is tracked CONTINUOUSLY
-# as "general" (never yet exposed to `exposure_outcomes`) from fu_start (later of 2017 / age 15)
-# until the EARLIEST of -- they get exposed (raw exposure date, regardless of diagnoser mode --
-# see note below), they get `downstream_outcome`, or fu_end (left Clalit / died / STUDY_END --
-# see FOLLOW-UP END above). That continuous interval is then split
+# as "general" (never yet exposed to `exposure_outcomes`) from fu_start (latest of 2017 / age 15 /
+# joined Clalit) until the EARLIEST of -- they get exposed (raw exposure date, regardless of
+# diagnoser mode -- see note below), they get `downstream_outcome`, or fu_end (left Clalit / died /
+# STUDY_END -- see FOLLOW-UP START AND END above). That continuous interval is then split
 # across whatever calendar periods the caller asks for (whole years, split-2023 years,
 # quarters, ...) via ordinary Lexis splitting, giving a genuine period-specific rate with no
 # anchor choice involved at all.
@@ -356,7 +394,7 @@ def general_intervals(frame, exposure_outcomes, downstream_outcome):
     exposure_date = first_of_raw(frame, exposure_outcomes)
     down = frame[f"first_{downstream_outcome}"]
 
-    # per-patient tracking window: from fu_start (later of 2017 / age 15) to the earliest of
+    # per-patient tracking window: from fu_start (2017 / age 15 / joined Clalit) to the earliest of
     # exposure / fu_end (fu_end is already capped at STUDY_END)
     gen_start = frame["fu_start"].clip(lower=REGISTRY_START)
     fu_end = frame["fu_end"]
@@ -458,9 +496,9 @@ BASE_COLS = ["patient id", "birth date", "gender",
              "demographics_2023-district", "country of birth", "immigration date",
              "mailing language", "demographics_2023-insurance type",
              "charlson - lastuntil2023-charlson score total",
-             # --- follow-up (membership) window -- see FOLLOW-UP END below ---
+             # --- follow-up (membership) window -- see FOLLOW-UP START AND END above ---
              MARKETING_SECTOR_COL,   # Sector in the adjusted models
-             MEMBERSHIP_END_COL, MEMBERSHIP_PERIODS_COL]
+             MEMBERSHIP_START_COL, MEMBERSHIP_END_COL, MEMBERSHIP_PERIODS_COL]
 # Period-level columns needed for the Statement-1 supporting tests (2b uses the collapsed
 # "_start date" cols already in BASE; 5/9 need entry meta, 6 needs the downstream
 # diagnosis_vector) PLUS Statement 5, which needs "profession" for every outcome and
@@ -553,7 +591,7 @@ def build_frame(df):
     frame["charlson_score"]  = pd.to_numeric(
         df.get("charlson - lastuntil2023-charlson score total", pd.Series(index=df.index)), errors="coerce").values
 
-    # --- Follow-up window (see FOLLOW-UP END near the top of the file) ---
+    # --- Follow-up window (see FOLLOW-UP START AND END near the top of the file) ---
     if MEMBERSHIP_END_COL in df.columns:
         # DD/MM/YYYY text (steps A and B2) -- without dayfirst, 27/11/2023 would become NaT
         membership_end = pd.to_datetime(df[MEMBERSHIP_END_COL], errors="coerce", dayfirst=True)
@@ -561,11 +599,19 @@ def build_frame(df):
         print(f"WARNING: '{MEMBERSHIP_END_COL}' not found -- follow-up runs to STUDY_END for "
               f"everyone (membership end NOT taken into account)")
         membership_end = pd.Series(STUDY_END, index=df.index)
-    # follow-up starts at the later of REGISTRY_START and the 15th birthday (missing birth date
-    # -> REGISTRY_START); only the END of follow-up comes from membership
+    if MEMBERSHIP_START_COL in df.columns:
+        membership_start = pd.to_datetime(df[MEMBERSHIP_START_COL], errors="coerce", dayfirst=True)
+    else:
+        print(f"WARNING: '{MEMBERSHIP_START_COL}' not found -- time before joining Clalit is "
+              f"counted as follow-up")
+        membership_start = pd.Series(pd.NaT, index=df.index)
+    # follow-up starts at the latest of REGISTRY_START, the 15th birthday and the day the patient
+    # joined Clalit (max() skips a missing birth date / membership start)
     age15_date = pd.Series((birth + pd.DateOffset(years=FOLLOWUP_MIN_AGE)).values, index=frame.index)
     frame["age15_date"] = age15_date   # NaT = unknown birth date
-    frame["fu_start"] = age15_date.where(age15_date > REGISTRY_START, REGISTRY_START)
+    frame["membership_start"] = pd.to_datetime(membership_start).values   # NaT = unknown
+    frame["fu_start"] = pd.concat([age15_date, frame["membership_start"],
+                                   pd.Series(REGISTRY_START, index=frame.index)], axis=1).max(axis=1)
     frame["fu_end"] = membership_end.fillna(STUDY_END).clip(upper=STUDY_END).values   # 2079-06-06 = active
     frame[MEMBERSHIP_PERIODS_COL] = df.get(MEMBERSHIP_PERIODS_COL, pd.Series(index=df.index)).values
 

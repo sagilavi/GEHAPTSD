@@ -32,7 +32,7 @@ warnings.filterwarnings("ignore")
 import C_IRR_Core as core   # run-time state -- read as core.NAME
 from C_IRR_Core import (  # noqa: F401
     ALL_OUTCOMES, OCT7, REGISTRY_START, STUDY_END, exposed_intervals, first_of,
-    followup_end_for, general_intervals, member_days,
+    followup_end_for, general_intervals, member_days, prior_case,
 )
 
 
@@ -364,7 +364,8 @@ def group_person_time(cohort, frame, outcome, group):
     members = group_cohort(cohort, "crossing")
     boundary = _crossing_boundary(cohort).reindex(members.index)
     event = frame[f"first_{outcome}"].reindex(members.index)
-    at_risk = ~(event.notna() & (event <= OCT7))   # Y on/before Oct 7: not at risk of a first Y
+    # Y on/before Oct 7, or before joining Clalit: not at risk of a first Y
+    at_risk = ~((event <= OCT7) | prior_case(members["entry"], event))
     members, boundary, event = members[at_risk], boundary[at_risk], event[at_risk]
     is_event = event.notna() & (event <= boundary)
     if core.LAG_DAYS > 0:
